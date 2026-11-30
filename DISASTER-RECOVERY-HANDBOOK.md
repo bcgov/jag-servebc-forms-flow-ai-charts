@@ -4,7 +4,13 @@
 
 **Scope:** `a60371-dev` only. Repeat the same steps against `a60371-test`/`a60371-prod` with their own namespace, hostnames, and secrets once dev is validated.
 
-**Values convention:** every Helm chart below is installed with `-f values-local/<env>/<chart>.yaml`, not long inline `--set` chains. That directory is gitignored (real secrets live in it) — see `values-local/README.md`. **`values-local/dev/` already exists and reflects live `a60371-dev` today** (last captured 2026-09-16, real values already substituted) — for a dev rebuild, just use those files as-is, skip the YAML templates shown in each step below.
+**Values convention:** every Helm chart below is installed with `-f values-local/<env>/<chart>.yaml`, not long inline `--set` chains. That directory is gitignored (real secrets live in it) — see `values-local/README.md`. **`values-local/dev/` already exists and reflects live `a60371-dev` today** (all 9 releases verified identical to `helm get values` on 2026-10-14, real values already substituted) — for a dev rebuild, just use those files as-is, skip the YAML templates shown in each step below.
+
+**Helm rules (apply to every step):**
+- Upgrade with `helm upgrade <release> charts/<release> -f values-local/<env>/<release>.yaml` — **no `--reuse-values`**. `-f` alone makes the file the release's complete value set, so the file *is* the source of truth and nothing silently reverts.
+- Never `oc set image`/`oc set env`/`oc set resources` on a Helm-managed workload — change the values file and `helm upgrade` instead. If someone already did, Helm 4 refuses the next upgrade with `conflict with "kubectl-set"`; re-run once with `--force-conflicts` to hand the field back to Helm.
+- Charts whose nginx sidecar config lives in `templates/proxy-config.yaml` (`forms-flow-forms`, `forms-flow-analytics`, `forms-flow-api`) do **not** restart pods when only that file changes — follow the upgrade with `oc rollout restart deploy/<name>`.
+- Before upgrading, `diff <(helm get manifest <release> -n $NS) <(helm template <release> charts/<release> -f values-local/<env>/<release>.yaml -n $NS)` shows exactly what will change.
 
 **For a new environment (`test`/`prod`):** the YAML shown in each step is a *template*, not a file you can save verbatim — `${GATEWAY}`/`${NS}`/`${DOMAIN}`/etc. inside a YAML block are **not** shell-expanded just because they look like it (that only happens inside actual bash strings, never inside file content). Either hand-substitute each placeholder before saving, or generate the real file with `envsubst` once the env vars from Step 0 are exported:
 ```bash
@@ -49,36 +55,146 @@ cd /path/to/jag-servebc-forms-flow-ai-charts
 Formsflow uses the existing shared Patroni Postgres cluster and a dedicated Mongo instance — it does **not** get its own Postgres via Helm (`postgresql-ha.enabled=false` everywhere below).
 
 ```bash
-DB_SUFFIX=_82   # bump this if reusing an environment that already has a "_82" generation
+DB_SUFFIX=_82          # Postgres database-name tag only — bump if this env already has an "_82" generation
+DB_SECRET=formsflow-db-82   # Kubernetes names can't contain "_" — the secret is NOT "formsflow-db${DB_SUFFIX}"
 
-# Create one DB + user per component on the shared Patroni cluster (formsflowdb, keycloakdb,
-# bpmdb, webapidb, analyticsdb, servebcdb) — see Phase 1 of the main runbook for the exact
-# `oc exec patroni-0 -- psql` commands if this cluster doesn't already have them.
+# Patroni must be healthy first: one Leader + every Replica "running" on the same timeline, lag ~0.
+oc exec patroni-1 -n "$NS" -- patronictl list
+```
 
-# One consolidated secret holds every DB connection field components read via secretKeyRef —
-# create/patch it with real values for whichever DBs you just created:
-oc create secret generic "formsflow-db${DB_SUFFIX}" -n "$NS" \
+**Postgres databases + users.** Generate each password once into a shell variable and reuse it for both the `CREATE USER` and the secret below — a password generated separately in each place won't match. Database names carry `${DB_SUFFIX}`, user names don't; `servebcdb` gets **no** suffix (ServeLegal's own data, not tied to a formsflow generation).
+```bash
+PATRONI_SUPERUSER=$(oc get secret patroni-creds -n "$NS" -o jsonpath='{.data.superuser-username}' | base64 -d)
+PATRONI_SUPERPASS=$(oc get secret patroni-creds -n "$NS" -o jsonpath='{.data.superuser-password}' | base64 -d)
+BPM_DB_PASS=$(openssl rand -hex 24); WEBAPI_DB_PASS=$(openssl rand -hex 24); KEYCLOAK_DB_PASS=$(openssl rand -hex 24)
+ANALYTICS_DB_PASS=$(openssl rand -hex 24); SERVEBC_DB_PASS=$(openssl rand -hex 24)
+
+oc run psql-client --rm -i --restart=Never -n "$NS" --image=postgres:16-alpine -- \
+  env PGPASSWORD="$PATRONI_SUPERPASS" psql -U "$PATRONI_SUPERUSER" -h patroni-master <<SQL
+CREATE USER bpmuser WITH PASSWORD '${BPM_DB_PASS}';           CREATE DATABASE bpmdb${DB_SUFFIX} OWNER bpmuser;
+CREATE USER webapiuser WITH PASSWORD '${WEBAPI_DB_PASS}';     CREATE DATABASE webapidb${DB_SUFFIX} OWNER webapiuser;
+CREATE USER keycloakuser WITH PASSWORD '${KEYCLOAK_DB_PASS}'; CREATE DATABASE keycloakdb${DB_SUFFIX} OWNER keycloakuser;
+CREATE USER analyticsuser WITH PASSWORD '${ANALYTICS_DB_PASS}'; CREATE DATABASE analyticsdb${DB_SUFFIX} OWNER analyticsuser;
+CREATE USER servebcuser WITH PASSWORD '${SERVEBC_DB_PASS}';   CREATE DATABASE servebcdb OWNER servebcuser;
+SQL
+```
+(If a user already exists — e.g. `dev`, where these roles predate this stack — skip its `CREATE USER` and read its existing password instead; see runbook Phase 1.1.)
+
+**Mongo (formio)** — dedicated `formio-mongodb-dev` instance (MongoDB 3.6 — use the `mongo:4.4` client image, `mongosh` refuses to connect). Its root user is `admin` with the password in secret key `admin-password`. **A plain `apps/v1` `Deployment`, not a `DeploymentConfig`** (migrated 2026-11-18 — the original DC was created 2022-01-24 and never meaningfully touched since, which is almost certainly why OCIO's platform-level "no manifest change in >1 year" cleanup policy kept silently scaling it to 0 every few weeks; a `Deployment` gets real `managedFields` history instead of looking permanently stale).
+
+If it doesn't exist yet (true from-scratch rebuild — on a running `a60371-dev`-style env this already exists, skip to the `oc scale` line):
+```bash
+oc create secret generic formio-mongodb-dev-secret -n "$NS" \
+  --from-literal=database-user=formiouser \
+  --from-literal=database-password="<mongo app-user password>" \
+  --from-literal=admin-password="<mongo admin password>"
+oc apply -n "$NS" -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: formio-mongodb-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
+  storageClassName: netapp-file-standard
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: formio-mongodb-dev
+spec:
+  selector: { name: formio-mongodb-dev }
+  ports: [{ name: mongodb, port: 27017, targetPort: 27017, protocol: TCP }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: formio-mongodb-dev
+  labels: { app: formio-dev, name: formio-mongodb-dev, role: db, template: formio-mongodb-dev }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { name: formio-mongodb-dev } }
+  template:
+    metadata:
+      labels: { app: formio-dev, name: formio-mongodb-dev, role: db, template: formio-mongodb-dev }
+    spec:
+      containers:
+      - name: formio-mongodb-dev
+        image: registry.access.redhat.com/rhscl/mongodb-36-rhel7
+        imagePullPolicy: IfNotPresent
+        ports: [{ containerPort: 27017, protocol: TCP }]
+        env:
+        - { name: MONGODB_USER, valueFrom: { secretKeyRef: { name: formio-mongodb-dev-secret, key: database-user } } }
+        - { name: MONGODB_PASSWORD, valueFrom: { secretKeyRef: { name: formio-mongodb-dev-secret, key: database-password } } }
+        - { name: MONGODB_ADMIN_PASSWORD, valueFrom: { secretKeyRef: { name: formio-mongodb-dev-secret, key: admin-password } } }
+        - { name: MONGODB_DATABASE, value: formio }
+        livenessProbe: { tcpSocket: { port: 27017 }, initialDelaySeconds: 30, periodSeconds: 10, timeoutSeconds: 1, failureThreshold: 3 }
+        readinessProbe:
+          exec: { command: ["/bin/sh", "-i", "-c", "timeout 1 mongo 127.0.0.1:27017/$MONGODB_DATABASE -u $MONGODB_USER -p $MONGODB_PASSWORD --eval='quit();'"] }
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 1
+          failureThreshold: 3
+        resources: { limits: { cpu: 750m, memory: 256Mi }, requests: { cpu: 100m, memory: 100Mi } }
+        volumeMounts: [{ name: formio-mongodb-dev-data, mountPath: /var/lib/mongodb/data }]
+      volumes: [{ name: formio-mongodb-dev-data, persistentVolumeClaim: { claimName: formio-mongodb-dev } }]
+EOF
+```
+
+```bash
+oc scale deploy/formio-mongodb-dev -n "$NS" --replicas=1   # leave at 1 from here on — formio depends on it
+oc wait --for=condition=ready pod -l name=formio-mongodb-dev -n "$NS" --timeout=180s
+MONGO_ADMIN_PASS=$(oc get secret formio-mongodb-dev-secret -n "$NS" -o jsonpath='{.data.admin-password}' | base64 -d)
+FORMIO_DB_PASS=$(openssl rand -hex 24)
+oc run mongo-client --rm -i --restart=Never -n "$NS" --image=mongo:4.4 -- \
+  mongo "mongodb://admin:${MONGO_ADMIN_PASS}@formio-mongodb-dev:27017/admin" --eval "
+    db.getSiblingDB('formio_82').createUser({user:'formiouser', pwd:'${FORMIO_DB_PASS}', roles:[{role:'readWrite', db:'formio_82'}]})"
+```
+
+**One consolidated secret** holding every DB connection field the charts read via `secretKeyRef`:
+```bash
+oc create secret generic "$DB_SECRET" -n "$NS" \
   --from-literal=FORMSFLOW_API_HOSTNAME=patroni-master \
   --from-literal=FORMSFLOW_API_DB_NAME=webapidb${DB_SUFFIX} \
   --from-literal=FORMSFLOW_API_DB_USER=webapiuser \
-  --from-literal=FORMSFLOW_API_DB_PASSWORD="$(openssl rand -base64 24)" \
+  --from-literal=FORMSFLOW_API_DB_PASSWORD="$WEBAPI_DB_PASS" \
   --from-literal=BPM_DB_HOST=patroni-master \
   --from-literal=BPM_DB_NAME=bpmdb${DB_SUFFIX} \
   --from-literal=BPM_DB_USER=bpmuser \
-  --from-literal=BPM_DB_PASSWORD="$(openssl rand -base64 24)" \
+  --from-literal=BPM_DB_PASSWORD="$BPM_DB_PASS" \
   --from-literal=KEYCLOAK_DB_HOST=patroni-master \
   --from-literal=KEYCLOAK_DB_PORT=5432 \
   --from-literal=KEYCLOAK_DB_NAME=keycloakdb${DB_SUFFIX} \
   --from-literal=KEYCLOAK_DB_USER=keycloakuser \
-  --from-literal=KEYCLOAK_DB_PASSWORD="$(openssl rand -base64 24)" \
-  --from-literal=ANALYTICS_DB_CONNECTION_STRING="postgresql://analyticsuser:$(openssl rand -base64 24)@patroni-master:5432/analyticsdb${DB_SUFFIX}"
-
-# Mongo (formio) — separate small dedicated instance, not Patroni
-oc scale dc/formio-mongodb-dev -n "$NS" --replicas=1   # if the DC already exists from a prior install
-oc rollout status dc/formio-mongodb-dev -n "$NS" --timeout=120s
+  --from-literal=KEYCLOAK_DB_PASSWORD="$KEYCLOAK_DB_PASS" \
+  --from-literal=ANALYTICS_DB_CONNECTION_STRING="postgresql://analyticsuser:${ANALYTICS_DB_PASS}@patroni-master:5432/analyticsdb${DB_SUFFIX}" \
+  --from-literal=SERVEBC_DB_HOST=patroni-master \
+  --from-literal=SERVEBC_DB_NAME=servebcdb \
+  --from-literal=SERVEBC_DB_USER=servebcuser \
+  --from-literal=SERVEBC_DB_PASSWORD="$SERVEBC_DB_PASS" \
+  --from-literal=FORMIO_DB_HOST=formio-mongodb-dev \
+  --from-literal=FORMIO_DB_PORT=27017 \
+  --from-literal=FORMIO_DB_NAME=formio_82 \
+  --from-literal=FORMIO_DB_USER=formiouser \
+  --from-literal=FORMIO_DB_PASSWORD="$FORMIO_DB_PASS"
 ```
+`openssl rand -hex` (not `-base64`) avoids `+`/`/`/`=` characters that break connection strings and `curl -d`. Step 2 needs the Mongo user/password/db name (`mongodb.auth.*`); Step 3 needs the `SERVEBC_DB_*` values (that chart can't read this secret).
 
-Record the Mongo user/password/db name you use — you'll pass them into Step 2 (`mongodb.auth.*`).
+**PodDisruptionBudget for Patroni** (lets platform node drains proceed one pod at a time; blocks them only if a member is unhealthy — fix Patroni rather than deleting the PDB):
+```bash
+oc apply -n "$NS" -f - <<'EOF'
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: patroni
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: patroni
+EOF
+```
 
 ---
 
@@ -130,9 +246,9 @@ ches:
 database:
   host: patroni-master
   port: 5432
-  dbName: "servebcdb_82"   # match this env's DB_SUFFIX from Step 1
+  dbName: "servebcdb"   # never suffixed — see Step 1
   username: servebcuser
-  password: "<openssl rand -base64 24>"
+  password: "<same $SERVEBC_DB_PASS as Step 1>"
 s3:
   host: ag-pssg-sharedservices.objectstore.gov.bc.ca
   bucketName: "<this env's bucket>"
@@ -163,7 +279,7 @@ keycloak:
     hostname: "forms-flow-idm-${NS}.${DOMAIN}"   # substitute your actual NS/DOMAIN
     tls: true
   externalDatabase:
-    existingSecret: "formsflow-db_82"   # match this env's DB_SUFFIX from Step 1
+    existingSecret: "formsflow-db-82"   # $DB_SECRET from Step 1 (hyphen, not underscore)
     existingSecretHostKey: KEYCLOAK_DB_HOST
     existingSecretPortKey: KEYCLOAK_DB_PORT
     existingSecretUserKey: KEYCLOAK_DB_USER
@@ -287,10 +403,14 @@ ingress:
 `ingress.tls=false` + `extraTls: [{}]` is required exactly as shown — `ingress.tls=true` alone, or `selfSigned=true`, produces a broken/untrusted cert.
 
 ```bash
-oc scale dc/formio-mongodb-dev -n "$NS" --replicas=1   # leave running from here on, don't scale back to 0
+oc scale deploy/formio-mongodb-dev -n "$NS" --replicas=1   # leave running from here on, don't scale back to 0
 helm upgrade --install forms-flow-forms charts/forms-flow-forms -f values-local/${ENV:-dev}/forms-flow-forms.yaml --namespace "$NS"
 ```
 See Verify step for confirming the root credential actually works (not just that the pod is reachable).
+
+- `formio-mongodb-dev` and `forms-flow-forms` must both stay at 1 replica — if either is scaled to 0, the form builder/renderer breaks while every other health check still passes. Restore Mongo first, then forms. This recurred 5 times between 2026-10-14 and 2026-11-18 while Mongo was still a `DeploymentConfig` created back in 2022 and never substantively changed since — root-caused to OCIO's platform-level "no manifest change in >1 year" auto-scale-down policy, not a code/config bug. Fixed 2026-11-18 by migrating it to a real `Deployment` (Step 1 above); shouldn't recur now that the object has genuine change history again.
+- The chart's nginx sidecar has `absolute_redirect off;` (`templates/proxy-config.yaml`) — without it, `/formio` (no trailing slash) redirects the browser to an unreachable `http://<host>:8080/formio/`.
+- `admin.password` in this chart's values is not read by any template — the pod takes `ROOT_EMAIL`/`ROOT_PASSWORD` from the `forms-flow-ai` secret. Keep it equal to Step 2's anyway so there's a single value everywhere.
 
 ---
 
@@ -309,7 +429,7 @@ ingress:
   selfSigned: false
   extraTls: [{}]
 ExternalDatabase:
-  ExistingSecretName: "formsflow-db_82"   # match this env's DB_SUFFIX
+  ExistingSecretName: "formsflow-db-82"   # $DB_SECRET from Step 1 (hyphen, not underscore)
   ExistingDatabaseHostKey: FORMSFLOW_API_HOSTNAME
   ExistingDatabaseNameKey: FORMSFLOW_API_DB_NAME
   ExistingDatabaseUserNameKey: FORMSFLOW_API_DB_USER
@@ -342,7 +462,7 @@ ingress:
       paths: ["/redash", "/setup"]
   tls: [{}]
 externalPostgreSQLSecret:
-  name: "formsflow-db_82"   # match this env's DB_SUFFIX
+  name: "formsflow-db-82"   # $DB_SECRET from Step 1 (hyphen, not underscore)
   key: ANALYTICS_DB_CONNECTION_STRING
 server:
   env:
@@ -353,6 +473,9 @@ server:
 ```bash
 helm upgrade --install forms-flow-analytics charts/forms-flow-analytics -f values-local/${ENV:-dev}/forms-flow-analytics.yaml --namespace "$NS"
 ```
+- `REDASH_HOST` must be the gateway URL (Redash builds absolute links in emails/redirects from it). If it's ever wrong on the running pod, re-run the upgrade from the values file — `--reuse-values` won't fix it.
+- The chart's nginx sidecar has `absolute_redirect off;` (`templates/proxy-config.yaml`) so `/redash` and `/setup` don't redirect to `http://<host>:8080/...`. After changing that file: `oc rollout restart deploy/forms-flow-analytics-server`.
+- **First run:** a fresh Redash has no organization — open `https://${GATEWAY}/redash/setup` directly to create the admin user + org, then import dashboards.
 
 ---
 
@@ -376,7 +499,7 @@ camunda:
   database:
     port: 5432
   ExternalDatabase:
-    ExistingSecretName: "formsflow-db_82"   # match this env's DB_SUFFIX
+    ExistingSecretName: "formsflow-db-82"   # $DB_SECRET from Step 1 (hyphen, not underscore)
     ExistingDatabaseHostKey: BPM_DB_HOST
     ExistingDatabaseNameKey: BPM_DB_NAME
     ExistingDatabaseUsernameKey: BPM_DB_USER
@@ -430,22 +553,52 @@ helm upgrade --install servebc-api charts/servebc-api -f values-local/${ENV:-dev
 
 ## 10. Frontend — `forms-flow-web`, `forms-flow-web-root-config`, microfrontends
 
-Build all EE frontend images from `bcgov-c/jag-servebc-forms-flow-ai-ee` (see that repo's own OpenShift-specific Dockerfile fixes — already applied there, don't need to be redone):
-```bash
-cd /path/to/forms-flow-ai-ee
-for d in forms-flow-web forms-flow-web-root-config forms-flow-api forms-flow-bpm; do
-  ( cd "$d" && oc start-build "${d}$( [ "$d" = forms-flow-web ] || [ "$d" = forms-flow-bpm ] && echo -ee )" \
-      --from-dir=. -n "$TOOLS_NS" --follow )
-done
-```
-(`forms-flow-api`/`forms-flow-bpm` were already built in Steps 6/8 above if following in order — this is just for reference if rebuilding standalone.)
+Three images, two repos:
 
-**`forms-flow-web`** (Helm-managed). `values-local/dev/forms-flow-web.yaml` (template):
+| Image (`a60371-tools`) | Source | Deployed as |
+|---|---|---|
+| `forms-flow-web-ee` | `bcgov-c/jag-servebc-forms-flow-ai-ee` → `forms-flow-web/` | Helm release `forms-flow-web` |
+| `forms-flow-web-root-config` | same repo → `forms-flow-web-root-config/` | plain Deployment (not Helm) — **the page users log in at** |
+| `forms-flow-microfrontend` | `bcgov/jag-servebc-forms-flow-ai-micro-front-ends` (repo root, `openshift/Dockerfile`) | plain Deployment (not Helm) |
+
+**Tag every image with its source commit** (`dev-v8.2.6-<sha>`), never reuse a tag — the previous tag stays available for rollback.
+
+### 10.1 Stage clean build contexts (committed `HEAD` only — no local `node_modules`)
+```bash
+EE=/path/to/jag-servebc-forms-flow-ai-ee            # branch release/8.2.6
+MFE_REPO=/path/to/jag-servebc-forms-flow-ai-micro-front-ends   # branch main
+BUILD=$(mktemp -d)
+EE_SHA=$(git -C $EE rev-parse --short=7 HEAD); MFE_SHA=$(git -C $MFE_REPO rev-parse --short=7 HEAD)
+MF_VERSION=v8.2.6     # must equal ARG MF_VERSION in the micro-front-ends openshift/Dockerfile
+
+mkdir -p $BUILD/web $BUILD/rootcfg $BUILD/mfe
+git -C $EE archive HEAD forms-flow-web             | tar -x -C $BUILD/web     --strip-components=1
+git -C $EE archive HEAD forms-flow-web-root-config | tar -x -C $BUILD/rootcfg --strip-components=1
+git -C $MFE_REPO archive HEAD                      | tar -x -C $BUILD/mfe
+cp $BUILD/mfe/openshift/Dockerfile $BUILD/mfe/Dockerfile    # binary builds use ./Dockerfile at the context root
+```
+
+### 10.2 Build (one-time `oc new-build --name=<bc> --binary --strategy=docker -n $TOOLS_NS` if the BuildConfig doesn't exist yet)
+```bash
+oc start-build forms-flow-web-ee          --from-dir=$BUILD/web     -n "$TOOLS_NS" --follow   # ~4 min
+oc start-build forms-flow-web-root-config --from-dir=$BUILD/rootcfg -n "$TOOLS_NS" --follow   # ~1 min
+oc start-build forms-flow-microfrontend   --from-dir=$BUILD/mfe     -n "$TOOLS_NS" --follow   # ~15 min, builds all 8 packages
+oc tag ${TOOLS_NS}/forms-flow-web-ee:latest          ${TOOLS_NS}/forms-flow-web-ee:dev-v8.2.6-${EE_SHA}
+oc tag ${TOOLS_NS}/forms-flow-web-root-config:latest ${TOOLS_NS}/forms-flow-web-root-config:dev-v8.2.6-${EE_SHA}
+oc tag ${TOOLS_NS}/forms-flow-microfrontend:latest   ${TOOLS_NS}/forms-flow-microfrontend:dev-v8.2.6-${MFE_SHA}
+```
+- `oc start-build --build-arg` **silently does nothing** for binary builds — anything build-time goes in the Dockerfile itself (e.g. `ARG MF_VERSION=...` default) or a committed file.
+- The microfrontend Dockerfile builds from the repo root on purpose: four packages `require("../webpack.formio.js")` and `forms-flow-nav` imports `../../../forms-flow-theme/scss`, which don't exist in a single-package build context.
+- The combined image serves each package at `/<package>@${MF_VERSION}/<package>.js` (same layout AOT publishes to S3), plus `/version`.
+
+### 10.3 Deploy
+
+**`forms-flow-web`** — set `image.tag: dev-v8.2.6-<EE_SHA>` in `values-local/<env>/forms-flow-web.yaml`. Template:
 ```yaml
 image:
   registry: image-registry.openshift-image-registry.svc:5000
   repository: "${TOOLS_NS}/forms-flow-web-ee"
-  tag: "dev-${EE_VERSION}"
+  tag: "dev-v8.2.6-<EE_SHA>"
   pullSecrets: ["default-dockercfg-ng9fs"]
 ingress:
   hostname: "${GATEWAY}"
@@ -462,28 +615,56 @@ web:
   enable_tasks_module: "true"
   enable_dashboards_module: "false"
 ```
-
 ```bash
 helm upgrade --install forms-flow-web charts/forms-flow-web -f values-local/${ENV:-dev}/forms-flow-web.yaml --namespace "$NS"
 ```
 
-**`forms-flow-web-root-config`** — NOT Helm-managed, plain manifests (`oc apply`/`oc set env` per the runbook's Phase 3.11). Build, then:
+**`forms-flow-microfrontend`** (Deployment + Service on 8080 + edge Route `forms-flow-microfrontend-${NS}.${DOMAIN}`, `imagePullSecrets: default-dockercfg-ng9fs`):
 ```bash
-oc set image deployment/forms-flow-web-root-config \
-  forms-flow-web-root-config=image-registry.openshift-image-registry.svc:5000/${TOOLS_NS}/forms-flow-web-root-config:dev-${EE_VERSION} -n "$NS"
-oc set env deployment/forms-flow-web-root-config -n "$NS" \
+oc set image deploy/forms-flow-microfrontend -n "$NS" \
+  "*=image-registry.openshift-image-registry.svc:5000/${TOOLS_NS}/forms-flow-microfrontend:dev-v8.2.6-${MFE_SHA}"
+```
+
+**`forms-flow-web-root-config`** (Deployment + Service on 8080 + edge Route `forms-flow-web-root-config-${NS}.${DOMAIN}`). The container **must** run `env.sh` before nginx (it renders `config/config.js` from env vars) — the image's default CMD skips it:
+```yaml
+command: ["/bin/bash", "-c", "/usr/share/nginx/html/config/env.sh && nginx -g 'daemon off;'"]
+```
+Image + full runtime env, in one rollout. **Every `REACT_APP_MF_*` URL and `REACT_APP_CUSTOM_THEME_URL` is required** — since EE `release/8.2.6` @ `3ade410` the import map is built at runtime from these (an unset one = that module silently fails to load), and the BC Gov theme (`/themeConfig/customTheme.json`) is only applied when `REACT_APP_CUSTOM_THEME_URL` is set:
+```bash
+MF=https://forms-flow-microfrontend-${NS}.${DOMAIN}
+oc rollout pause deploy/forms-flow-web-root-config -n "$NS"
+oc set image deploy/forms-flow-web-root-config -n "$NS" \
+  "*=image-registry.openshift-image-registry.svc:5000/${TOOLS_NS}/forms-flow-web-root-config:dev-v8.2.6-${EE_SHA}"
+oc set env deploy/forms-flow-web-root-config -n "$NS" \
+  NODE_ENV=production \
   REACT_APP_API_SERVER_URL="https://${GATEWAY}/formio" \
   REACT_APP_API_PROJECT_URL="https://${GATEWAY}/formio" \
   REACT_APP_WEB_BASE_URL="https://${GATEWAY}/webapi" \
   REACT_APP_BPM_URL="https://${GATEWAY}/camunda" \
   REACT_APP_KEYCLOAK_URL="https://forms-flow-idm-${NS}.${DOMAIN}" \
+  REACT_APP_KEYCLOAK_URL_HTTP_RELATIVE_PATH=/auth \
   REACT_APP_KEYCLOAK_URL_REALM=forms-flow-ai \
   REACT_APP_KEYCLOAK_CLIENT=forms-flow-web \
-  REACT_APP_APPLICATION_NAME="ServeLegal"
+  REACT_APP_APPLICATION_NAME="ServeLegal" \
+  REACT_APP_MULTI_TENANCY_ENABLED=false \
+  REACT_APP_ENABLE_FORMS_MODULE=true REACT_APP_ENABLE_TASKS_MODULE=true \
+  REACT_APP_ENABLE_PROCESSES_MODULE=true REACT_APP_ENABLE_APPLICATIONS_MODULE=true \
+  REACT_APP_ENABLE_DASHBOARDS_MODULE=false \
+  REACT_APP_CUSTOM_THEME_URL=/themeConfig/customTheme.json \
+  REACT_APP_MF_FORMSFLOW_WEB_URL="https://${GATEWAY}/forms-flow-web.js" \
+  REACT_APP_MF_FORMSFLOW_NAV_URL="$MF/forms-flow-nav@${MF_VERSION}/forms-flow-nav.js" \
+  REACT_APP_MF_FORMSFLOW_SERVICE_URL="$MF/forms-flow-service@${MF_VERSION}/forms-flow-service.js" \
+  REACT_APP_MF_FORMSFLOW_COMPONENTS_URL="$MF/forms-flow-components@${MF_VERSION}/forms-flow-components.js" \
+  REACT_APP_MF_FORMSFLOW_ADMIN_URL="$MF/forms-flow-admin@${MF_VERSION}/forms-flow-admin.js" \
+  REACT_APP_MF_FORMSFLOW_INTEGRATION_URL="$MF/forms-flow-integration@${MF_VERSION}/forms-flow-integration.js" \
+  REACT_APP_MF_FORMSFLOW_REVIEW_URL="$MF/forms-flow-review@${MF_VERSION}/forms-flow-review.js" \
+  REACT_APP_MF_FORMSFLOW_SUBMISSIONS_URL="$MF/forms-flow-submissions@${MF_VERSION}/forms-flow-submissions.js"
+oc rollout resume deploy/forms-flow-web-root-config -n "$NS"
+for d in forms-flow-web forms-flow-microfrontend forms-flow-web-root-config; do oc rollout status deploy/$d -n "$NS" --timeout=240s; done
 ```
-(Route: `forms-flow-web-root-config-${NS}.${DOMAIN}` — this is the actual public entry point users log in at, distinct from `${GATEWAY}` which is the API/asset gateway.)
+A routine rebuild with no URL changes only needs the `oc set image` lines. Browsers may keep an old `config/config.js` — test changes in a private window.
 
-**Microfrontends** — 8 packages (`forms-flow-admin`, `forms-flow-components`, `forms-flow-integration`, `forms-flow-nav`, `forms-flow-review`, `forms-flow-service`, `forms-flow-submissions`, `forms-flow-theme`) built as **one combined image** from `bcgov/jag-servebc-forms-flow-ai-micro-front-ends` (`main` branch), deployed as a plain Deployment+Service+Route (no Helm). See that repo's own `.github/workflows/README.md` for the build pipeline, or build locally with the same binary-build pattern as above. Route: `forms-flow-microfrontend-${NS}.${DOMAIN}`.
+**Rollback:** `forms-flow-web` → previous `image.tag` in values + `helm upgrade`; root-config/microfrontend → `oc set image` to the previous tag. Roll **root-config and microfrontend back together** if `MF_VERSION` changed between them — the root-config URLs must point at paths the running microfrontend image actually serves. (Pre-2026-10-14 images: `forms-flow-web-ee:dev-v8.2.6`, `forms-flow-web-root-config:dev-v8.2.6`, `forms-flow-microfrontend:dev-v8.3.0-alpha-20260824`; that root-config bakes its `@v8.3.0-alpha` URLs in at build time and ignores `REACT_APP_MF_*`.)
 
 ---
 
@@ -510,8 +691,31 @@ curl -sk -o /dev/null -w "formio login -> %{http_code} (expect 200)\n" -X POST "
 # servebc-api
 curl -sk -o /dev/null -w "servebc-api -> %{http_code}\n" "https://servebc-api-${NS}.${DOMAIN}/api/v1/healthcheck"
 
-# the actual entry point — do this one in a real browser, not curl
-echo "https://forms-flow-web-root-config-${NS}.${DOMAIN}/"
+# no :8080 redirects (expect https://${GATEWAY}/formio/ and .../redash/)
+curl -s -o /dev/null -w "/formio -> %{redirect_url}\n" "https://${GATEWAY}/formio"
+curl -s -o /dev/null -w "/redash -> %{redirect_url}\n" "https://${GATEWAY}/redash"
+
+# frontend: root-config up, runtime config has every MF URL + theme URL, every module loads with CORS
+RC="https://forms-flow-web-root-config-${NS}.${DOMAIN}"
+curl -s -o /dev/null -w "root-config -> %{http_code}\n" "$RC/"
+curl -s "$RC/config/config.js" | grep -oE 'REACT_APP_CUSTOM_THEME_URL:"[^"]*"'          # must not be ""
+curl -s "https://forms-flow-microfrontend-${NS}.${DOMAIN}/version"; echo                     # = MF_VERSION
+curl -s "$RC/config/config.js" | grep -oE 'REACT_APP_MF_[A-Z_]+_URL:"[^"]+"' | grep -oE 'https://[^"]+' | sort -u |
+  while read u; do curl -s -o /dev/null -H "Origin: $RC" -D - "$u" | tr -d '\r' |
+    awk -v u="${u##*/}" '/^HTTP/{c=$2} tolower($1)=="access-control-allow-origin:"{a=$2} END{print u, c, "cors=" a}'; done   # expect 200 cors=*
+
+# Patroni: Leader + Replica both "running", same TL, lag 0; PDB "ALLOWED DISRUPTIONS" = 1
+oc exec patroni-0 -n "$NS" -- patronictl list
+oc get pdb patroni -n "$NS"
+
+# Helm releases match the values files exactly (no drift)
+for r in forms-flow-ai forms-flow-servebc-config forms-flow-idm forms-flow-forms forms-flow-api forms-flow-analytics forms-flow-bpm servebc-api forms-flow-web; do
+  diff -q <(helm get values $r -n "$NS" -o yaml | yq -P 'sort_keys(..)') <(yq -P 'sort_keys(..)' values-local/${ENV:-dev}/$r.yaml) >/dev/null && echo "$r in sync" || echo "$r DRIFT"
+done
+
+# the actual entry point — do this one in a real browser (private window), not curl
+echo "$RC/"
+echo "$RC/public/home/ncq"   # public NCQ landing page (no login)
 ```
 
 **Real browser smoke test, not optional:** log in as `formsflow-client`, submit a form, confirm a Camunda process + webapi application record is created; log in as `formsflow-reviewer`, confirm the task appears (manual refresh, not real-time — known gap); log in as `formsflow-designer`, confirm the form builder loads and a new form can be created and saved.
@@ -521,6 +725,8 @@ echo "https://forms-flow-web-root-config-${NS}.${DOMAIN}/"
 ## Known permanent gaps (don't try to fix these during a rebuild — they're accepted, documented limitations)
 
 - No real-time task-list push (custom Java extension not ported)
-- No custom `ServiceFlow` public NCQ document-serving flow
+- No custom `ServiceFlow` public NCQ document-serving flow (a public landing page exists at `<root-config>/public/home/ncq`; the legacy `ncq-${NS}` Route still targets the `forms-flow-web` Service, not root-config, so that hostname doesn't show it)
 - IDIR login requires an external BC Gov CSS/SSO portal update (redirect URI) that only the SSO integration owner can make
 - Bitnami `keycloak`/`postgresql-ha`/`mongodb` images are on the frozen `bitnamilegacy` catalog — fine for dev, revisit before prod
+- **Pending decision (2026-10-14): Keycloak moving to the OCIO-provisioned custom realm `serve-legal-documents` on `dev.loginproxy.gov.bc.ca`** (IDIR already configured there). Until formsflow is repointed, Step 4's self-hosted `forms-flow-idm` is still what's live. Realm-local admins for that realm need `realm-management` → `realm-admin`, which master-realm admins can't grant (403) — request it from the OCIO SSO team.
+- **root-config's `index.ejs` loads 31 render-blocking assets from 8 public CDNs** (jsdelivr, unpkg, cdn.form.io, cdnjs, Google Fonts, AOT's `forms-flow-microfrontends.aot-technologies.com` for the theme CSS). A slow/failed CDN stalls the first page load after login (jsdelivr's unversioned `@bpmn-io/properties-panel` CSS hung ~30s then 503'd on 2026-10-14). Plan: self-host them in the root-config image.
