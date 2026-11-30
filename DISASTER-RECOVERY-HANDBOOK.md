@@ -569,27 +569,28 @@ EE=/path/to/jag-servebc-forms-flow-ai-ee            # branch release/8.2.6
 MFE_REPO=/path/to/jag-servebc-forms-flow-ai-micro-front-ends   # branch main
 BUILD=$(mktemp -d)
 EE_SHA=$(git -C $EE rev-parse --short=7 HEAD); MFE_SHA=$(git -C $MFE_REPO rev-parse --short=7 HEAD)
-MF_VERSION=v8.2.6     # must equal ARG MF_VERSION in the micro-front-ends openshift/Dockerfile
+MF_VERSION=$(cat $MFE_REPO/VERSION | tr -d '[:space:]')   # e.g. v8.2.6-rc — read, never hardcoded; must match root-config's REACT_APP_MF_FORMSFLOW_*_URL
 
-mkdir -p $BUILD/web $BUILD/rootcfg $BUILD/mfe
+mkdir -p $BUILD/web $BUILD/rootcfg
 git -C $EE archive HEAD forms-flow-web             | tar -x -C $BUILD/web     --strip-components=1
 git -C $EE archive HEAD forms-flow-web-root-config | tar -x -C $BUILD/rootcfg --strip-components=1
-git -C $MFE_REPO archive HEAD                      | tar -x -C $BUILD/mfe
-cp $BUILD/mfe/openshift/Dockerfile $BUILD/mfe/Dockerfile    # binary builds use ./Dockerfile at the context root
+# forms-flow-microfrontend builds straight from $MFE_REPO's own repo root (its own committed
+# Dockerfile/nginx.conf/VERSION) — no staging needed, see 10.2.
 ```
 
 ### 10.2 Build (one-time `oc new-build --name=<bc> --binary --strategy=docker -n $TOOLS_NS` if the BuildConfig doesn't exist yet)
 ```bash
 oc start-build forms-flow-web-ee          --from-dir=$BUILD/web     -n "$TOOLS_NS" --follow   # ~4 min
 oc start-build forms-flow-web-root-config --from-dir=$BUILD/rootcfg -n "$TOOLS_NS" --follow   # ~1 min
-oc start-build forms-flow-microfrontend   --from-dir=$BUILD/mfe     -n "$TOOLS_NS" --follow   # ~15 min, builds all 8 packages
+oc start-build forms-flow-microfrontend   --from-dir=$MFE_REPO      -n "$TOOLS_NS" --follow   # ~15 min, builds all 8 packages from the repo's own root Dockerfile
 oc tag ${TOOLS_NS}/forms-flow-web-ee:latest          ${TOOLS_NS}/forms-flow-web-ee:dev-v8.2.6-${EE_SHA}
 oc tag ${TOOLS_NS}/forms-flow-web-root-config:latest ${TOOLS_NS}/forms-flow-web-root-config:dev-v8.2.6-${EE_SHA}
-oc tag ${TOOLS_NS}/forms-flow-microfrontend:latest   ${TOOLS_NS}/forms-flow-microfrontend:dev-v8.2.6-${MFE_SHA}
+oc tag ${TOOLS_NS}/forms-flow-microfrontend:latest   ${TOOLS_NS}/forms-flow-microfrontend:dev-${MFE_SHA}
 ```
-- `oc start-build --build-arg` **silently does nothing** for binary builds — anything build-time goes in the Dockerfile itself (e.g. `ARG MF_VERSION=...` default) or a committed file.
-- The microfrontend Dockerfile builds from the repo root on purpose: four packages `require("../webpack.formio.js")` and `forms-flow-nav` imports `../../../forms-flow-theme/scss`, which don't exist in a single-package build context.
-- The combined image serves each package at `/<package>@${MF_VERSION}/<package>.js` (same layout AOT publishes to S3), plus `/version`.
+- `oc start-build --build-arg` **silently does nothing** for binary builds — anything build-time goes in the Dockerfile itself or a committed file (this is exactly why `forms-flow-microfrontend`'s version now comes from a committed `VERSION` file rather than a build arg).
+- **`forms-flow-microfrontend` builds from this repo's own committed root `Dockerfile` (added 2026-08-24, commit `da7c3bab` — predates and supersedes an earlier hand-reconstructed `openshift/Dockerfile`, which was untracked, never committed, and deleted 2026-11-30 once this was discovered).** It stages each package's monorepo-root cross-imports (`../webpack.formio.js`, `forms-flow-nav`'s `../../../forms-flow-theme/scss`) into each package's own isolated build stage — unlike the old reconstruction, you don't need to think about build-context layout at all; `--from-dir=$MFE_REPO` (the plain repo root) just works.
+- **The version string baked into every asset path comes from the repo's committed `VERSION` file, not a build arg** — read it (`10.1` above), don't hardcode it, and don't let it drift from root-config's `REACT_APP_MF_FORMSFLOW_*_URL` env vars (currently `v8.2.6-rc`). **After every microfrontend rebuild, verify `curl https://forms-flow-microfrontend-${NS}.${DOMAIN}/version` matches those env vars exactly** before considering the deploy done — `oc rollout status` alone doesn't catch a mismatch, and a wrong version here means every microfrontend silently 404s with no build-time error. (2026-11-30: a same-day incident shipped exactly this mismatch after running `--from-dir=.` straight from a live checkout without reading `VERSION` first; first misdiagnosed as Docker layer caching, which a `noCache: true` rebuild disproved before the real cause was found.)
+- The combined image also serves plain `/version` (just the file, via `nginx.conf`'s own `location = /version` block) — same content as the `VERSION` file, useful for a quick check without `oc exec`.
 
 ### 10.3 Deploy
 
@@ -664,7 +665,9 @@ for d in forms-flow-web forms-flow-microfrontend forms-flow-web-root-config; do 
 ```
 A routine rebuild with no URL changes only needs the `oc set image` lines. Browsers may keep an old `config/config.js` — test changes in a private window.
 
-**Rollback:** `forms-flow-web` → previous `image.tag` in values + `helm upgrade`; root-config/microfrontend → `oc set image` to the previous tag. Roll **root-config and microfrontend back together** if `MF_VERSION` changed between them — the root-config URLs must point at paths the running microfrontend image actually serves. (Pre-2026-10-14 images: `forms-flow-web-ee:dev-v8.2.6`, `forms-flow-web-root-config:dev-v8.2.6`, `forms-flow-microfrontend:dev-v8.3.0-alpha-20260824`; that root-config bakes its `@v8.3.0-alpha` URLs in at build time and ignores `REACT_APP_MF_*`.)
+**Do not consider this deploy done once rollout status is `successfully rolled out`.** Run the frontend block of 10.4's verification (the `/version` curl + the per-module CORS/200 loop) immediately after every `forms-flow-microfrontend` rebuild — `oc rollout status` only confirms pods are Ready, it says nothing about whether the version baked into the image (from its committed `VERSION` file, see 10.2) actually matches what root-config's env vars are asking for. A 2026-11-30 deploy skipped this and shipped a silent 404 on every microfrontend that only surfaced when a human opened DevTools.
+
+**Rollback:** `forms-flow-web` → previous `image.tag` in values + `helm upgrade`; root-config/microfrontend → `oc set image` to the previous tag. Roll **root-config and microfrontend back together** if the version baked into the microfrontend image changed between them — the root-config URLs must point at paths the running microfrontend image actually serves. (Pre-2026-10-14 images: `forms-flow-web-ee:dev-v8.2.6`, `forms-flow-web-root-config:dev-v8.2.6`, `forms-flow-microfrontend:dev-v8.3.0-alpha-20260824`, that root-config bakes its `@v8.3.0-alpha` URLs in at build time and ignores `REACT_APP_MF_*`; from 2026-11-30, `forms-flow-microfrontend` versions track its repo's own committed `VERSION` file rather than anything we control at build time — check `VERSION` at the commit being rolled back to, not just the image tag's SHA.)
 
 ---
 
